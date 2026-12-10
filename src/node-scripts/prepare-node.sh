@@ -15,7 +15,9 @@ fi
 mkdir -p /etc/tkounter /root/.ssh
 chmod 700 /root/.ssh
 [ -f /etc/tkounter/node_uuid ] || generate_uuid_v4 > /etc/tkounter/node_uuid
-[ -f /root/.ssh/id_ed25519 ] || dropbearkey -t ed25519 -f /root/.ssh/id_ed25519
-dropbearkey -y -f /root/.ssh/id_ed25519 | grep "^ssh-ed25519" > /root/.ssh/id_ed25519.pub
+command -v usign >/dev/null 2>&1 || { echo "usign not found on node" >&2; exit 1; }
+[ -f /etc/tkounter/identity.sec ] || (umask 077; usign -G -s /etc/tkounter/identity.sec -p /etc/tkounter/identity.pub -c "tkounter node identity")
+chmod 600 /etc/tkounter/identity.sec
+[ -s /etc/tkounter/identity.pub ] || { echo "Missing /etc/tkounter/identity.pub" >&2; exit 1; }
 [ -f /root/.ssh/id_ed25519_tunnel ] || dropbearkey -t ed25519 -f /root/.ssh/id_ed25519_tunnel
 dropbearkey -y -f /root/.ssh/id_ed25519_tunnel | grep "^ssh-ed25519" > /root/.ssh/id_ed25519_tunnel.pub

@@ -595,7 +595,7 @@ async function prepareNode({ host, name, username, password, forceUuid, onProgre
         host,
         username,
         password,
-        command: 'printf "REG=%s\\nTUN=%s\\n" "$(cat /root/.ssh/id_ed25519.pub)" "$(cat /root/.ssh/id_ed25519_tunnel.pub)"',
+        command: 'printf "REG=%s\\nTUN=%s\\n" "$(grep -v "^untrusted comment:" /etc/tkounter/identity.pub | head -n1)" "$(cat /root/.ssh/id_ed25519_tunnel.pub)"',
         onOutput: log
     })
 
@@ -661,6 +661,10 @@ async function finishProvisioning({
 
     const normalizedNodesRuntimeUrl = normalizeBaseUrl(nodesRuntimeUrl)
     const normalizedWsUrl = normalizeWsUrl(wsUrl)
+    const normalizedUpdateChannel = updateChannel || 'stable'
+    if (!/^[a-z0-9_-]+$/.test(normalizedUpdateChannel)) {
+        throw new Error('Invalid updateChannel')
+    }
 
     let adminKeyInstalled = false
     if (serverAdminPublicKey) {
@@ -716,7 +720,7 @@ async function finishProvisioning({
         UPDATES_BASE_URL: escapeForJsonLiteral(UPDATES_BASE_URL),
         UPDATES_APP: escapeForJsonLiteral(UPDATES_APP),
         UPDATES_FLAVOR: escapeForJsonLiteral(UPDATES_FLAVOR),
-        UPDATE_CHANNEL: escapeForJsonLiteral(updateChannel || 'stable')
+        UPDATE_CHANNEL: escapeForJsonLiteral(normalizedUpdateChannel)
     })
 
     const installScript = [
@@ -724,6 +728,7 @@ async function finishProvisioning({
         `UPDATES_BASE_URL="${UPDATES_BASE_URL}"`,
         `UPDATES_APP="${UPDATES_APP}"`,
         `UPDATES_FLAVOR="${UPDATES_FLAVOR}"`,
+        `UPDATE_CHANNEL=${shellSingleQuote(normalizedUpdateChannel)}`,
         'mkdir -p /etc/tkounter /overlay/tkounter /tmp/tkounter-update',
         // Always overwritten: a unit re-provisioned against another environment
         // (e.g. dev -> prod) must not keep pointing at the old nodes runtime.
