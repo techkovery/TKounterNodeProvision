@@ -411,6 +411,7 @@ async function inspectNode({ host, username, password }) {
         uuid: output.UUID || '',
         nodeName: String(output.NAME || '').trim(),
         hostname,
+        model: String(rpcInfo?.model || '').trim() || 'unknown',
         mac: output.MAC || 'unknown',
         firmwareVersion,
         state: output.STATE || 'unknown'
@@ -527,10 +528,8 @@ async function waitForServicesRunning({ host, username, password, onOutput, maxA
     throw new Error(`Services unavailable after ${maxAttempts} attempts`)
 }
 
-// Runs `tkounter-vpn.sh check` from /tmp (nothing is installed yet) so a node
-// whose firmware can't be configured for the VPN is rejected before it is
-// modified or registered in TKounterManager.
-async function checkVpnCompatibility({ host, username, password, log }) {
+// Runs `tkounter-vpn.sh check` from /tmp (nothing is installed yet); never modifies the node.
+async function getVpnCompatibility({ host, username, password }) {
     const command = [
         'cat > /tmp/tkounter-vpn-check.sh <<"EOT"',
         readNodeScript('tkounter-vpn.sh'),
@@ -543,10 +542,23 @@ async function checkVpnCompatibility({ host, username, password, log }) {
 
     const { stdout } = await sshExec({ host, username, password, command, timeoutMs: 30000 })
     const result = parseKeyValueLines(stdout)
-    log(`VPN compatibility: ${result.CHECK || 'unknown'} (GL.iNet firmware ${result.FIRMWARE || 'unknown'})`)
+    return {
+        compatible: result.CHECK === 'ok',
+        reasons: result.CHECK === 'ok'
+            ? []
+            : (result.REASONS || `check_exit_${result.CHECK_EXIT || 'unknown'}`).split(' ').filter(Boolean),
+        glFirmware: result.FIRMWARE || ''
+    }
+}
 
-    if (result.CHECK !== 'ok') {
-        throw new Error(`Node is not compatible with the TKounter VPN setup: ${result.REASONS || `check exited with code ${result.CHECK_EXIT}`}`)
+// Rejects a node whose firmware can't be configured for the VPN before it is
+// modified or registered in TKounterManager.
+async function checkVpnCompatibility({ host, username, password, log }) {
+    const vpn = await getVpnCompatibility({ host, username, password })
+    log(`VPN compatibility: ${vpn.compatible ? 'ok' : 'incompatible'} (GL.iNet firmware ${vpn.glFirmware || 'unknown'})`)
+
+    if (!vpn.compatible) {
+        throw new Error(`Node is not compatible with the TKounter VPN setup: ${vpn.reasons.join(' ')}`)
     }
 }
 
@@ -954,6 +966,7 @@ async function finishProvisioning({
 module.exports = {
     discoverNodes,
     inspectNode,
+    getVpnCompatibility,
     prepareNode,
     finishProvisioning
 }

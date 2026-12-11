@@ -4,7 +4,7 @@ const pkg = require('../package.json')
 const config = require('./config')
 const jobs = require('./jobs')
 const { requireAuth } = require('./auth')
-const { discoverNodes, inspectNode, prepareNode, finishProvisioning } = require('./provisioning')
+const { discoverNodes, inspectNode, getVpnCompatibility, prepareNode, finishProvisioning } = require('./provisioning')
 
 const cfg = config.load()
 
@@ -70,7 +70,8 @@ app.post('/inspect', async (req, res) => {
 
     try {
         const result = await inspectNode({ host, username, password })
-        res.json(result)
+        const vpn = await getVpnCompatibility({ host, username, password })
+        res.json({ ...result, vpn })
     } catch (err) {
         res.status(500).json({ error: err.message })
     }
