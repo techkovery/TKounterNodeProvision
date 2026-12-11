@@ -530,17 +530,23 @@ async function waitForServicesRunning({ host, username, password, onOutput, maxA
 
 // Runs `tkounter-vpn.sh check` from /tmp (nothing is installed yet); never modifies the node.
 async function getVpnCompatibility({ host, username, password }) {
+    // Script sent through stdin: dropbear rejects exec commands longer than 9000 bytes.
     const command = [
-        'cat > /tmp/tkounter-vpn-check.sh <<"EOT"',
-        readNodeScript('tkounter-vpn.sh'),
-        'EOT',
+        'cat > /tmp/tkounter-vpn-check.sh',
         'sh /tmp/tkounter-vpn-check.sh check',
         'rc=$?',
         'rm -f /tmp/tkounter-vpn-check.sh',
         'echo "CHECK_EXIT=$rc"'
     ].join('\n')
 
-    const { stdout } = await sshExec({ host, username, password, command, timeoutMs: 30000 })
+    const { stdout } = await sshExec({
+        host,
+        username,
+        password,
+        command,
+        stdin: `${readNodeScript('tkounter-vpn.sh')}\n`,
+        timeoutMs: 30000
+    })
     const result = parseKeyValueLines(stdout)
     return {
         compatible: result.CHECK === 'ok',
@@ -623,13 +629,10 @@ async function applyVpn({ host, username, password, vpn, log }) {
     const ssh = (command, options = {}) => sshExec({ host, username, password, command, timeoutMs: 15000, ...options })
 
     log('Installing VPN configuration script...')
-    await ssh([
-        'set -e',
-        'cat > /usr/bin/tkounter-vpn.sh <<"EOT"',
-        readNodeScript('tkounter-vpn.sh'),
-        'EOT',
-        'chmod 755 /usr/bin/tkounter-vpn.sh'
-    ].join('\n'), { onOutput: log })
+    await ssh(
+        'set -e\ncat > /usr/bin/tkounter-vpn.sh.new\nchmod 755 /usr/bin/tkounter-vpn.sh.new\nmv -f /usr/bin/tkounter-vpn.sh.new /usr/bin/tkounter-vpn.sh',
+        { stdin: `${readNodeScript('tkounter-vpn.sh')}\n`, onOutput: log }
+    )
 
     // Through stdin so the key never shows up in a command line on the node;
     // tkounter-vpn.sh deletes the file when it finishes.
