@@ -12,13 +12,14 @@ donde se instala tiene un firewall que restringe el tráfico saliente, hay que
 pedir que se autoricen estos destinos (por **nombre de dominio**, no por IP
 fija — las IPs de estos servicios pueden cambiar con el tiempo):
 
-| Destino                                                   | Puerto                    | Para qué                                                                                                                        |
-| --------------------------------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `*.techkovery.eu` (`nodes.` / `nodes-dev.` según entorno) | 443 (HTTPS)               | Envío de datos/estado del nodo (`HttpSender`/`StatusReporter` en TKounterNode)                                                  |
-| `*.techkovery.eu`                                         | 80 (HTTP, solo `/ws`)     | Canal de comandos WebSocket                                                                                                     |
-| IP/host del servidor + `tunnelPort` asignado al nodo      | 22 (o el puerto asignado) | Túnel SSH inverso (`autossh`) usado para acceso remoto admin                                                                    |
-| `updates.techkovery.eu`                                   | 443 (HTTPS)               | Actualizaciones del binario `tkounter` (`Updater`)                                                                              |
-| `fw.gl-inet.com`                                          | 443 (HTTPS)               | Feed de paquetes `opkg` del fabricante (GL.iNet) — necesario para instalar/actualizar `autossh`, `ca-bundle`, `libstdcpp`, etc. |
+| Destino                                                    | Puerto                | Para qué                                                                                                             |
+| ---------------------------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `*.techkovery.eu` (`nodes.` / `nodes-dev.` según entorno)  | 443 (HTTPS)           | Envío de datos/estado del nodo (`HttpSender`/`StatusReporter` en TKounterNode)                                       |
+| `*.techkovery.eu`                                          | 80 (HTTP, solo `/ws`) | Canal de comandos WebSocket                                                                                          |
+| `vpn.techkovery.eu` y relés DERP configurados en Headscale | 443 (HTTPS)           | VPN de acceso remoto admin (Tailscale/Headscale)                                                                     |
+| Cualquier destino                                          | UDP 3478 y 41641      | Opcional: conexiones VPN directas (sin ellos el tráfico VPN va por los relés DERP sobre 443)                         |
+| `updates.techkovery.eu`                                    | 443 (HTTPS)           | Actualizaciones del binario `tkounter` (`Updater`)                                                                   |
+| `fw.gl-inet.com`                                           | 443 (HTTPS)           | Feed de paquetes `opkg` del fabricante (GL.iNet) — necesario para instalar/actualizar `ca-bundle`, `libstdcpp`, etc. |
 
 Si el firewall del cliente solo permite reglas por IP, hay que resolver estos
 dominios en el momento de la instalación y anotar la IP resultante, sabiendo

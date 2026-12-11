@@ -14,6 +14,16 @@ const UPDATES_BASE_URL = 'https://updates.techkovery.eu'
 const UPDATES_APP = 'tkounter'
 const UPDATES_FLAVOR = 'techkovery'
 
+const VPN_AUTH_KEY_FILE = '/tmp/tkounter-vpn-authkey'
+const VPN_APPLY_OUTPUT = '/tmp/tkounter-vpn.out'
+const VPN_APPLY_TIMEOUT_MS = 5 * 60 * 1000
+const VPN_APPLY_POLL_MS = 3000
+const LOGIN_SERVER_RE = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/
+const MAGIC_DNS_DOMAIN_RE = /^[a-z0-9.-]+$/
+const VPN_AUTH_KEY_RE = /^[A-Za-z0-9_-]{8,200}$/
+// Same accepted types as TKounterManager utils/sshPublicKey.js; one key per line, no options.
+const SSH_PUBLIC_KEY_RE = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/]+={0,3}( [\x21-\x7e][\x20-\x7e]{0,99})?$/
+
 const GL_INET_DISCOVERY_PAYLOAD = {
     jsonrpc: '2.0',
     id: 1,
@@ -75,18 +85,22 @@ function renderNodeScript(name, replacements) {
     return content
 }
 
-// Escapes a value so it can be embedded inside a double-quoted string in a
-// generated shell script file (e.g. SERVER="__SERVER__"). The value becomes
-// literal file content on the node, later interpreted by /bin/sh when that
-// script runs, so it still needs shell-safe escaping at that point.
-function escapeForDoubleQuotedShellLiteral(value) {
-    return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$').replace(/`/g, '\\`')
-}
-
 // Escapes a value for embedding inside a JSON string literal in a template.
 function escapeForJsonLiteral(value) {
     return JSON.stringify(String(value)).slice(1, -1)
 }
+
+// Parses the KEY=VALUE lines printed by the node scripts (last occurrence wins).
+function parseKeyValueLines(text) {
+    const result = {}
+    for (const line of String(text || '').split('\n')) {
+        const match = line.match(/^([A-Z0-9_]+)=(.*)$/)
+        if (match) result[match[1]] = match[2].trim()
+    }
+    return result
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
 // Builds the unified shell script installed on the node that keeps the SSH
 // hostname in sync with the (possibly duplicated) descriptive node name.
@@ -291,7 +305,7 @@ async function discoverNodes({
     return glInetDevices.filter(Boolean)
 }
 
-function sshExec({ host, username, password, command, timeoutMs = 30000, onOutput = null }) {
+function sshExec({ host, username, password, command, timeoutMs = 30000, onOutput = null, stdin = null }) {
     return new Promise((resolve, reject) => {
         const conn = new Client()
         let stdout = ''
@@ -337,6 +351,10 @@ function sshExec({ host, username, password, command, timeoutMs = 30000, onOutpu
                         onOutput(`[stderr] ${chunk}`)
                     }
                 })
+
+                if (stdin !== null) {
+                    stream.end(stdin)
+                }
             })
         }).on('error', reject).connect({
             host,
@@ -454,8 +472,9 @@ async function waitForNodeReboot({ host, username, password, onOutput, maxAttemp
 async function checkServicesRunning({ host, username, password, onOutput }) {
     const command = [
         'tk=$(ps w | grep -w "[t]kounter" | head -n1 || true)',
+        'ts=$(/usr/sbin/tailscale status --json --peers=false 2>/dev/null | jsonfilter -e "@.BackendState" 2>/dev/null)',
         'as=$(ps w | grep -w "[a]utossh" | head -n1 || true)',
-        'printf "TKOUNTER=%s\\nAUTOSSH=%s\\n" "$tk" "$as"'
+        'printf "TKOUNTER=%s\\nTAILSCALE=%s\\nAUTOSSH=%s\\n" "$tk" "$ts" "$as"'
     ].join('\n')
 
     const { stdout } = await sshExec({
@@ -466,21 +485,25 @@ async function checkServicesRunning({ host, username, password, onOutput }) {
         timeoutMs: 10000
     })
 
-    const hastkounter = /TKOUNTER=.+/.test(stdout)
-    const hasAutossh = /AUTOSSH=.+/.test(stdout)
+    const status = parseKeyValueLines(stdout)
+    const hasTkounter = Boolean(status.TKOUNTER)
+    const vpnRunning = status.TAILSCALE === 'Running'
 
     if (typeof onOutput === 'function') {
-        onOutput(`Service status: tkounter=${hastkounter ? 'OK' : 'STOPPED'}, autossh=${hasAutossh ? 'OK' : 'STOPPED'}`)
+        onOutput(`Service status: tkounter=${hasTkounter ? 'OK' : 'STOPPED'}, vpn=${status.TAILSCALE || 'STOPPED'}`)
     }
 
-    if (!hastkounter) {
+    if (!hasTkounter) {
         throw new Error('tkounter is not running')
     }
-    if (!hasAutossh) {
-        throw new Error('autossh is not running')
+    if (!vpnRunning) {
+        throw new Error('the VPN (Tailscale) is not running')
+    }
+    if (status.AUTOSSH) {
+        throw new Error('the legacy autossh tunnel is still running')
     }
 
-    return { tkounter: hastkounter, autossh: hasAutossh }
+    return { tkounter: hasTkounter, vpn: vpnRunning }
 }
 
 async function waitForServicesRunning({ host, username, password, onOutput, maxAttempts = 24, delayMs = 5000 }) {
@@ -502,6 +525,165 @@ async function waitForServicesRunning({ host, username, password, onOutput, maxA
     }
 
     throw new Error(`Services unavailable after ${maxAttempts} attempts`)
+}
+
+// Runs `tkounter-vpn.sh check` from /tmp (nothing is installed yet) so a node
+// whose firmware can't be configured for the VPN is rejected before it is
+// modified or registered in TKounterManager.
+async function checkVpnCompatibility({ host, username, password, log }) {
+    const command = [
+        'cat > /tmp/tkounter-vpn-check.sh <<"EOT"',
+        readNodeScript('tkounter-vpn.sh'),
+        'EOT',
+        'sh /tmp/tkounter-vpn-check.sh check',
+        'rc=$?',
+        'rm -f /tmp/tkounter-vpn-check.sh',
+        'echo "CHECK_EXIT=$rc"'
+    ].join('\n')
+
+    const { stdout } = await sshExec({ host, username, password, command, timeoutMs: 30000 })
+    const result = parseKeyValueLines(stdout)
+    log(`VPN compatibility: ${result.CHECK || 'unknown'} (GL.iNet firmware ${result.FIRMWARE || 'unknown'})`)
+
+    if (result.CHECK !== 'ok') {
+        throw new Error(`Node is not compatible with the TKounter VPN setup: ${result.REASONS || `check exited with code ${result.CHECK_EXIT}`}`)
+    }
+}
+
+function normalizeVpnSettings(vpn) {
+    const loginServer = String(vpn?.loginServer || '').trim()
+    const magicDnsDomain = String(vpn?.magicDnsDomain || '').trim()
+    const authKey = String(vpn?.authKey || '').trim()
+
+    if (!LOGIN_SERVER_RE.test(loginServer)) throw new Error('Invalid vpn.loginServer')
+    if (!MAGIC_DNS_DOMAIN_RE.test(magicDnsDomain)) throw new Error('Invalid vpn.magicDnsDomain')
+    if (!VPN_AUTH_KEY_RE.test(authKey)) throw new Error('Invalid vpn.authKey')
+
+    return { loginServer, magicDnsDomain, authKey }
+}
+
+function normalizeAdminSshKeys(keys) {
+    if (keys == null) return []
+    if (!Array.isArray(keys)) throw new Error('adminSshKeys must be an array')
+
+    const normalized = [...new Set(keys.map(key => String(key).trim()).filter(Boolean))]
+    for (const key of normalized) {
+        if (!SSH_PUBLIC_KEY_RE.test(key)) throw new Error('adminSshKeys contains an invalid SSH public key')
+    }
+    return normalized
+}
+
+// Administrators' keys for SSH over the VPN. The keys installed by TKounter are
+// tracked in /etc/tkounter/admin_ssh_keys so a later run replaces exactly those
+// lines and never touches keys added to authorized_keys by other means.
+async function installAdminSshKeys({ host, username, password, adminSshKeys, log }) {
+    const writeKeysList = adminSshKeys.length
+        ? ['cat > /tmp/tkounter-admin-keys <<"EOT"', ...adminSshKeys, 'EOT']
+        : [': > /tmp/tkounter-admin-keys']
+
+    const command = [
+        'set -e',
+        'AK=/etc/dropbear/authorized_keys',
+        'LIST=/etc/tkounter/admin_ssh_keys',
+        'mkdir -p /etc/dropbear /etc/tkounter',
+        'touch "$AK"',
+        ...writeKeysList,
+        'cp "$AK" /tmp/tkounter-ak',
+        'if [ -s "$LIST" ]; then grep -vxF -f "$LIST" "$AK" > /tmp/tkounter-ak || true; fi',
+        'while IFS= read -r key; do',
+        '  [ -n "$key" ] || continue',
+        '  grep -qxF -e "$key" /tmp/tkounter-ak || printf "%s\\n" "$key" >> /tmp/tkounter-ak',
+        'done < /tmp/tkounter-admin-keys',
+        'cat /tmp/tkounter-ak > "$AK"',
+        'chmod 600 "$AK"',
+        'mv -f /tmp/tkounter-admin-keys "$LIST"',
+        'chmod 600 "$LIST"',
+        'rm -f /tmp/tkounter-ak'
+    ].join('\n')
+
+    await sshExec({ host, username, password, command, timeoutMs: 20000, onOutput: log })
+}
+
+// Installs tkounter-vpn.sh and runs `apply` detached from the SSH session: it
+// restarts Tailscale and dnsmasq and must finish (or roll back) on its own even
+// if the session drops. Progress is read back from its output file.
+async function applyVpn({ host, username, password, vpn, log }) {
+    const ssh = (command, options = {}) => sshExec({ host, username, password, command, timeoutMs: 15000, ...options })
+
+    log('Installing VPN configuration script...')
+    await ssh([
+        'set -e',
+        'cat > /usr/bin/tkounter-vpn.sh <<"EOT"',
+        readNodeScript('tkounter-vpn.sh'),
+        'EOT',
+        'chmod 755 /usr/bin/tkounter-vpn.sh'
+    ].join('\n'), { onOutput: log })
+
+    // Through stdin so the key never shows up in a command line on the node;
+    // tkounter-vpn.sh deletes the file when it finishes.
+    await ssh(`umask 077 && cat > ${VPN_AUTH_KEY_FILE}`, { stdin: vpn.authKey })
+
+    const applyCommand = [
+        '/usr/bin/tkounter-vpn.sh apply',
+        `--login-server ${shellSingleQuote(vpn.loginServer)}`,
+        `--magic-dns-domain ${shellSingleQuote(vpn.magicDnsDomain)}`,
+        `--auth-key-file ${VPN_AUTH_KEY_FILE}`
+    ].join(' ')
+
+    log('Joining the TKounter VPN (this can take a few minutes)...')
+    try {
+        await ssh([
+            `rm -f ${VPN_APPLY_OUTPUT}`,
+            `(trap '' HUP; ${applyCommand}; echo "EXIT_CODE=$?") > ${VPN_APPLY_OUTPUT} 2>&1 < /dev/null &`
+        ].join('\n'))
+    } catch (err) {
+        await ssh(`rm -f ${VPN_AUTH_KEY_FILE}`).catch(() => { })
+        throw err
+    }
+
+    const deadline = Date.now() + VPN_APPLY_TIMEOUT_MS
+    let output = ''
+    let printedLines = 0
+    while (Date.now() < deadline) {
+        await sleep(VPN_APPLY_POLL_MS)
+        try {
+            ({ stdout: output } = await ssh(`cat ${VPN_APPLY_OUTPUT} 2>/dev/null || true`))
+        } catch (err) {
+            log(`Waiting for the node to answer... (${err.message})`)
+            continue
+        }
+
+        const lines = output.split('\n').filter(Boolean)
+        lines.slice(printedLines).forEach(line => log(line))
+        printedLines = lines.length
+        if (/^EXIT_CODE=/m.test(output)) break
+    }
+
+    const result = parseKeyValueLines(output)
+    if (!result.EXIT_CODE) {
+        throw new Error('Timed out waiting for the VPN configuration to finish')
+    }
+    if (result.RESULT !== 'ok') {
+        throw new Error(`VPN configuration failed: ${result.ERROR || result.REASONS || result.RESULT || `exit code ${result.EXIT_CODE}`}`)
+    }
+    if (!result.VPN_IPV4) {
+        throw new Error('VPN configuration finished without a VPN IPv4 address')
+    }
+
+    return { vpnIPv4: result.VPN_IPV4, vpnNodeId: result.VPN_NODE_ID || null }
+}
+
+// Only works when this computer is itself connected to the TKounter VPN, so a
+// failure is reported as a warning: the node side was already verified by apply.
+async function verifySshViaVpn({ vpnIPv4, username, password, log }) {
+    try {
+        await sshExec({ host: vpnIPv4, username, password, command: 'echo ok', timeoutMs: 15000 })
+        log(`SSH over the VPN verified (${vpnIPv4}).`)
+        return true
+    } catch (err) {
+        log(`Warning: could not verify SSH over the VPN from this computer (${err.message}). Is this computer connected to the TKounter VPN?`)
+        return false
+    }
 }
 
 // First half of provisioning: everything that only needs SSH access to the
@@ -544,6 +726,9 @@ async function prepareNode({ host, name, username, password, forceUuid, onProgre
         throw new Error('forceUuid is not a valid uuid')
     }
 
+    log('Checking VPN compatibility...')
+    await checkVpnCompatibility({ host, username, password, log })
+
     if (normalizedForceUuid) {
         // Written as its own step (before prepare-node.sh, which only generates a
         // uuid when the file is missing) so a re-provisioned/replaced unit adopts
@@ -562,7 +747,7 @@ async function prepareNode({ host, name, username, password, forceUuid, onProgre
         })
     }
 
-    log('Preparing node (UUID, keys, base packages)...')
+    log('Preparing node (UUID, identity key, base packages)...')
     const prepScript = readNodeScript('prepare-node.sh')
 
     await sshExec({ host, username, password, command: prepScript, timeoutMs: 180000, onOutput: log })
@@ -589,20 +774,18 @@ async function prepareNode({ host, name, username, password, forceUuid, onProgre
         log(`Node hostname set to: ${appliedHostname}`)
     }
 
-    log('Reading node metadata and public keys...')
+    log('Reading node metadata and identity key...')
     const inspect = await inspectNode({ host, username, password })
     const { stdout: keyOut } = await sshExec({
         host,
         username,
         password,
-        command: 'printf "REG=%s\\nTUN=%s\\n" "$(grep -v "^untrusted comment:" /etc/tkounter/identity.pub | head -n1)" "$(cat /root/.ssh/id_ed25519_tunnel.pub)"',
+        command: 'printf "REG=%s\\n" "$(grep -v "^untrusted comment:" /etc/tkounter/identity.pub | head -n1)"',
         onOutput: log
     })
 
     const regMatch = keyOut.match(/^REG=(.*)$/m)
-    const tunMatch = keyOut.match(/^TUN=(.*)$/m)
     const regPubKey = regMatch ? regMatch[1].trim() : ''
-    const tunPubKey = tunMatch ? tunMatch[1].trim() : ''
 
     if (!inspect.uuid) {
         throw new Error('Could not get node_uuid from the node')
@@ -612,8 +795,8 @@ async function prepareNode({ host, name, username, password, forceUuid, onProgre
         throw new Error('Node did not adopt the forced uuid; aborting to avoid registering it under the wrong identity')
     }
 
-    if (!regPubKey || !tunPubKey) {
-        throw new Error('Could not get node public keys')
+    if (!regPubKey) {
+        throw new Error('Could not get the node identity public key')
     }
 
     log('Node ready for registration.')
@@ -624,7 +807,6 @@ async function prepareNode({ host, name, username, password, forceUuid, onProgre
         mac: inspect.mac,
         firmwareVersion: inspect.firmwareVersion,
         regPubKey,
-        tunPubKey,
         reprovisioned: Boolean(normalizedForceUuid)
     }
 }
@@ -632,31 +814,22 @@ async function prepareNode({ host, name, username, password, forceUuid, onProgre
 // Second half of provisioning: the caller (React) already registered the node
 // against its own backend (POST /api/nodes-provision) using the facts from
 // prepareNode(), and passes back here whatever that backend returned
-// (tunnelPort, serverAdminPublicKey, nodesRuntimeUrl, wsUrl) plus serverName.
+// (nodesRuntimeUrl, wsUrl, updateChannel, vpn, adminSshKeys).
 // This function never talks to any TKounterManager backend itself.
 async function finishProvisioning({
     host,
     username,
     password,
-    serverName,
     wsUrl,
     nodesRuntimeUrl,
-    tunnelPort,
-    serverAdminPublicKey,
     updateChannel,
+    vpn,
+    adminSshKeys,
     onProgress
 }) {
     const log = (message) => {
         console.log(`[PROVISION] ${message}`)
         if (typeof onProgress === 'function') onProgress(message)
-    }
-
-    const normalizedTunnelPort = Number(tunnelPort)
-    if (!Number.isInteger(normalizedTunnelPort) || normalizedTunnelPort <= 0) {
-        throw new Error('A valid tunnelPort is required')
-    }
-    if (!serverName) {
-        throw new Error('serverName is required')
     }
 
     const normalizedNodesRuntimeUrl = normalizeBaseUrl(nodesRuntimeUrl)
@@ -665,49 +838,11 @@ async function finishProvisioning({
     if (!/^[a-z0-9_-]+$/.test(normalizedUpdateChannel)) {
         throw new Error('Invalid updateChannel')
     }
+    const normalizedVpn = normalizeVpnSettings(vpn)
+    const normalizedAdminSshKeys = normalizeAdminSshKeys(adminSshKeys)
 
-    let adminKeyInstalled = false
-    if (serverAdminPublicKey) {
-        log('Installing server admin key for passwordless SSH...')
-        const installKeyScript = [
-            'set -e',
-            'mkdir -p /etc/dropbear',
-            'touch /etc/dropbear/authorized_keys',
-            'chmod 600 /etc/dropbear/authorized_keys',
-            `KEY=${shellSingleQuote(serverAdminPublicKey)}`,
-            'grep -qxF "$KEY" /etc/dropbear/authorized_keys || printf "%s\\n" "$KEY" >> /etc/dropbear/authorized_keys'
-        ].join('\n')
-        await sshExec({ host, username, password, command: installKeyScript, timeoutMs: 20000, onOutput: log })
-        adminKeyInstalled = true
-        log('Server admin key installed on node.')
-    } else {
-        log('No server admin key provided, skipping passwordless SSH setup.')
-    }
-
-    log('Writing tunnel script and init.d service...')
-
-    // Variables are substituted locally (not via remote `sed`) so a
-    // serverName/port never has to be interpolated into a line of shell that
-    // the remote node itself would parse.
-    const tunnelScript = [
-        'set -e',
-        'cat > /usr/bin/ssh_tunnel.sh <<"EOT"',
-        renderNodeScript('ssh-tunnel.sh', {
-            SERVER: escapeForDoubleQuotedShellLiteral(serverName),
-            PORT: String(normalizedTunnelPort)
-        }),
-        'EOT',
-        'chmod +x /usr/bin/ssh_tunnel.sh',
-        'cat > /etc/init.d/ssh_tunnel <<"EOT"',
-        readNodeScript('ssh-tunnel.init'),
-        'EOT',
-        'chmod +x /etc/init.d/ssh_tunnel',
-        '/etc/init.d/ssh_tunnel enable || true',
-        '/etc/init.d/ssh_tunnel stop >/dev/null 2>&1 || true',
-        '/etc/init.d/ssh_tunnel start || true'
-    ].join('\n')
-
-    await sshExec({ host, username, password, command: tunnelScript, timeoutMs: 90000, onOutput: log })
+    log(`Installing administrators' SSH keys (${normalizedAdminSshKeys.length})...`)
+    await installAdminSshKeys({ host, username, password, adminSshKeys: normalizedAdminSshKeys, log })
 
     log('Installing bootstrap/config and tkounter binary...')
 
@@ -773,6 +908,21 @@ async function finishProvisioning({
 
     await sshExec({ host, username, password, command: caBundleCronScript, timeoutMs: 30000, onOutput: log })
 
+    const { vpnIPv4, vpnNodeId } = await applyVpn({ host, username, password, vpn: normalizedVpn, log })
+    log(`Node joined the VPN with IP ${vpnIPv4}.`)
+    const sshViaVpn = await verifySshViaVpn({ vpnIPv4, username, password, log })
+
+    log('Removing legacy AutoSSH tunnel if present...')
+    const { stdout: legacyOut } = await sshExec({
+        host,
+        username,
+        password,
+        command: readNodeScript('legacy-autossh-cleanup.sh'),
+        timeoutMs: 60000
+    })
+    const legacyRemoved = (parseKeyValueLines(legacyOut).LEGACY_REMOVED || '').split(' ').filter(Boolean)
+    log(legacyRemoved.length ? `Legacy items removed: ${legacyRemoved.join(', ')}` : 'No legacy AutoSSH tunnel found.')
+
     log('Rebooting node...')
     await sshExec({
         host,
@@ -791,9 +941,12 @@ async function finishProvisioning({
 
     log('Provisioning completed successfully.')
     return {
-        tunnelPort: normalizedTunnelPort,
-        defaultSshAccess: `ssh root@localhost -p ${normalizedTunnelPort}`,
-        adminKeyInstalled,
+        vpnIPv4,
+        vpnNodeId,
+        sshViaVpn,
+        defaultSshAccess: `ssh root@${vpnIPv4}`,
+        adminSshKeysInstalled: normalizedAdminSshKeys.length,
+        legacyRemoved,
         state: 'ok'
     }
 }

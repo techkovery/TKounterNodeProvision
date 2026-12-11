@@ -101,9 +101,9 @@ app.post('/prepare', (req, res) => {
 })
 
 app.post('/finish', (req, res) => {
-    const { host, username, password, serverName, wsUrl, nodesRuntimeUrl, tunnelPort, serverAdminPublicKey, updateChannel } = req.body || {}
-    if (!host || !username || !serverName || !wsUrl || !nodesRuntimeUrl || !tunnelPort) {
-        return res.status(400).json({ error: 'host, username, serverName, wsUrl, nodesRuntimeUrl and tunnelPort are required' })
+    const { host, username, password, wsUrl, nodesRuntimeUrl, updateChannel, vpn, adminSshKeys } = req.body || {}
+    if (!host || !username || !wsUrl || !nodesRuntimeUrl || !vpn) {
+        return res.status(400).json({ error: 'host, username, wsUrl, nodesRuntimeUrl and vpn are required' })
     }
 
     const job = jobs.createJob()
@@ -111,12 +111,11 @@ app.post('/finish', (req, res) => {
         host,
         username,
         password,
-        serverName,
         wsUrl,
         nodesRuntimeUrl,
-        tunnelPort,
-        serverAdminPublicKey,
         updateChannel,
+        vpn,
+        adminSshKeys,
         onProgress: (message) => jobs.appendLog(job, message)
     }).then((result) => jobs.finish(job, result)).catch((err) => jobs.fail(job, err))
 
