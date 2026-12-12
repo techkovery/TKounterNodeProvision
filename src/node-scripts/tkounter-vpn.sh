@@ -285,10 +285,13 @@ run_apply() {
     [ -n "$AUTH_KEY_FILE" ] && [ -s "$AUTH_KEY_FILE" ] || fail "node is not registered in the VPN and no --auth-key-file was given"
     log "Registering node in the VPN"
     REGISTERED_NOW=1
-    "$TAILSCALE" up --reset --login-server="$LOGIN_SERVER" --auth-key="file:$AUTH_KEY_FILE" \
-      --accept-routes=false --accept-dns=false --timeout=60s >/dev/null 2>&1 ||
-      fail "tailscale up with the auth key failed"
-    wait_registered 30 || fail "node did not reach Running state after registration"
+    # Success is judged by the resulting state: `up` can exit non-zero even though the
+    # node registered (e.g. racing the interactive login GL.iNet's restart starts).
+    up_out=$("$TAILSCALE" up --reset --login-server="$LOGIN_SERVER" --auth-key="file:$AUTH_KEY_FILE" \
+      --accept-routes=false --accept-dns=false --timeout=60s 2>&1) ||
+      log "tailscale up reported an error: $(echo "$up_out" | tail -n 3 | tr '\n' ' ')"
+    wait_registered 30 ||
+      fail "node did not reach Running state after registration: $(echo "$up_out" | tail -n 3 | tr '\n' ' ')"
   fi
   rm -f "$AUTH_KEY_FILE"
 
