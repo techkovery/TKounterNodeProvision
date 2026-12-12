@@ -120,6 +120,22 @@ function buildHostnameScriptInstallCommand() {
     ].join('\n')
 }
 
+// Accepts "host" or "host:port", e.g. 127.0.0.1:2222 for a node reached through
+// a local forward of its legacy reverse tunnel (ssh -L 2222:127.0.0.1:<tunnelPort> server).
+function parseSshTarget(value) {
+    const match = String(value || '').trim().match(/^([A-Za-z0-9.-]+)(?::(\d{1,5}))?$/)
+    const port = match?.[2] ? Number(match[2]) : 22
+    if (!match || port < 1 || port > 65535) {
+        throw new Error(`Invalid host: ${value}`)
+    }
+    return { host: match[1], port }
+}
+
+function isTunnelTarget(value) {
+    const { host } = parseSshTarget(value)
+    return host === 'localhost' || host.startsWith('127.')
+}
+
 function isPrivateIPv4(ip) {
     if (!ip || typeof ip !== 'string') return false
     return ip.startsWith('10.') || ip.startsWith('192.168.') || /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)
@@ -306,6 +322,7 @@ async function discoverNodes({
 }
 
 function sshExec({ host, username, password, command, timeoutMs = 30000, onOutput = null, stdin = null }) {
+    const target = parseSshTarget(host)
     return new Promise((resolve, reject) => {
         const conn = new Client()
         let stdout = ''
@@ -357,7 +374,8 @@ function sshExec({ host, username, password, command, timeoutMs = 30000, onOutpu
                 }
             })
         }).on('error', reject).connect({
-            host,
+            host: target.host,
+            port: target.port,
             username,
             password,
             readyTimeout: timeoutMs
@@ -397,11 +415,14 @@ async function inspectNode({ host, username, password }) {
     }
 
     // Prefer GL.iNet RPC values when available, especially firmware_version.
+    // Not reachable through an SSH tunnel (only the node's port 22 is forwarded).
     let rpcInfo = null
-    try {
-        rpcInfo = await probeGlInetRpc(host, DEFAULT_DISCOVERY_RPC_TIMEOUT_MS)
-    } catch {
-        rpcInfo = null
+    if (!isTunnelTarget(host)) {
+        try {
+            rpcInfo = await probeGlInetRpc(parseSshTarget(host).host, DEFAULT_DISCOVERY_RPC_TIMEOUT_MS)
+        } catch {
+            rpcInfo = null
+        }
     }
 
     const hostname = String(rpcInfo?.hostname || output.HOSTNAME || '').trim() || 'unknown'
@@ -927,9 +948,20 @@ async function finishProvisioning({
     log(`Node joined the VPN with IP ${vpnIPv4}.`)
     const sshViaVpn = await verifySshViaVpn({ vpnIPv4, username, password, log })
 
+    // Removing AutoSSH closes the tunnel this session goes through: only done once the
+    // node is verified reachable over the VPN, which is used for the remaining steps.
+    let nodeHost = host
+    if (isTunnelTarget(host)) {
+        if (!sshViaVpn) {
+            throw new Error('SSH over the VPN could not be verified from this computer, so the legacy tunnel was kept. Connect this computer to the TKounter VPN and retry.')
+        }
+        nodeHost = vpnIPv4
+        log(`Continuing over the VPN (${vpnIPv4}).`)
+    }
+
     log('Removing legacy AutoSSH tunnel if present...')
     const { stdout: legacyOut } = await sshExec({
-        host,
+        host: nodeHost,
         username,
         password,
         command: readNodeScript('legacy-autossh-cleanup.sh'),
@@ -940,7 +972,7 @@ async function finishProvisioning({
 
     log('Rebooting node...')
     await sshExec({
-        host,
+        host: nodeHost,
         username,
         password,
         command: 'sync; sh -c "(sleep 1; reboot) >/dev/null 2>&1 &"',
@@ -949,10 +981,10 @@ async function finishProvisioning({
     })
 
     log('Waiting for node reboot...')
-    await waitForNodeReboot({ host, username, password, onOutput: log })
+    await waitForNodeReboot({ host: nodeHost, username, password, onOutput: log })
 
     log('Checking services on node...')
-    await waitForServicesRunning({ host, username, password, onOutput: log })
+    await waitForServicesRunning({ host: nodeHost, username, password, onOutput: log })
 
     log('Provisioning completed successfully.')
     return {
